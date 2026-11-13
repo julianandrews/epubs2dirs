@@ -1,8 +1,14 @@
 # epubs2dirs — Design & Implementation Plan
 
-Status: draft  
-Date: 2026-11-13  
+Status: implemented v0.1
+
+Date: 2026-11-13
+
 Target: v0.1.0
+
+Implementation note: the delivered matcher also uses LC's `usage=true`
+contribution counts as a conservative tie-breaker, and filters personal-name
+records that carry a title suffix. Those refinements are documented below.
 
 ## 1. Summary
 
@@ -89,18 +95,32 @@ CLI + config file
 
 The two-phase boundary is important:
 
+- Non-dry runs acquire an advisory lock for the source/output pair before
+  scanning, so overlapping cron/manual runs cannot prune each other.
+- Ownership/path validation runs before scanning or network work.
 - A network failure during author resolution aborts the run **before** the
   output tree is touched.
 - `--strict` validates metadata and author resolutions before apply; if there
   are violations, nothing is written.
+- Incomplete scans require `--allow-partial`; zero-book scans refuse to prune a
+  managed tree unless `--allow-empty` is set.
 - `apply` performs a preflight pass for ownership and path conflicts before it
   creates or removes anything.
+- Dry runs do not acquire the output lock, create the cache directory, or flush
+  the cache.
 
 ## 5. Project and module structure
 
 ```text
 epubs2dirs/
   Cargo.toml
+  Cargo.lock
+  flake.nix
+  flake.lock
+  nix/
+    package.nix          shared Rust package derivation
+    module.nix           NixOS module and systemd service/timer
+  README.md
   DESIGN.md
   src/
     main.rs              binary entry point; logging, exit codes
@@ -111,7 +131,8 @@ epubs2dirs/
     metadata.rs          EPUB metadata extraction via rbook
     authority/
       mod.rs             AuthorityResolver, Resolution, resolved-author types
-      loc.rs             id.loc.gov client + name matching
+      loc.rs             id.loc.gov client + query strategy
+      name.rs            private name normalization/matching helpers
       cache.rs           private JSON cache implementation
     group.rs             grouping plans; author grouping for v0.1
     apply.rs             marker, symlink diff/create/replace/prune
@@ -119,9 +140,8 @@ epubs2dirs/
     report.rs            human-readable summary rendering
     fsutil.rs            private path/name/symlink helpers
   tests/
-    integration.rs
-    fixtures/
-      loc/*.json         recorded suggest2 responses
+    common/mod.rs        generated EPUB 2/3 fixtures for tests
+    integration.rs       end-to-end engine/apply tests with a fake resolver
 ```
 
 `fsutil` and `authority::cache` are private modules. Everything listed in the
@@ -220,6 +240,8 @@ pub struct Config {
     pub author_dir_style: AuthorDirStyle,
     pub dry_run: bool,
     pub strict: bool,
+    pub allow_empty: bool,
+    pub allow_partial: bool,
 }
 
 impl Config {
@@ -253,10 +275,13 @@ pub struct SourceBook {
 pub struct ScanReport {
     pub books: Vec<SourceBook>,
     pub warnings: Vec<String>,
+    /// True when an entry was unreadable, a per-file operation failed, or a
+    /// symlinked book/directory was deliberately skipped.
+    pub incomplete: bool,
 }
 
 /// Recursively scan `root`, excluding every path in `excludes`.
-/// Paths outside `root` are ignored.
+/// Paths outside `root` are ignored with a warning.
 pub fn scan(root: &Path, excludes: &[PathBuf]) -> anyhow::Result<ScanReport>;
 ```
 
@@ -434,6 +459,17 @@ pub fn apply(
     plan: &GroupPlan,
     options: ApplyOptions,
 ) -> anyhow::Result<ApplyReport>;
+
+/// Read-only ownership/path validation. `Engine` calls this before scanning.
+pub fn validate(plan: &GroupPlan) -> anyhow::Result<()>;
+
+/// Advisory lock held by `Engine` for the duration of a non-dry run.
+#[derive(Debug)]
+pub struct RunLock {
+    // private file handle
+}
+
+pub fn acquire_lock(source_root: &Path, output_root: &Path) -> anyhow::Result<RunLock>;
 ```
 
 ### 6.10 `engine.rs`
@@ -452,8 +488,10 @@ pub struct RunReport {
     pub matched: usize,
     pub fallback: usize,
     pub ambiguous: usize,
+    pub dry_run: bool,
     pub apply: Option<ApplyReport>,
     pub warnings: Vec<String>,
+    pub unresolved_authors: Vec<String>,
     /// Populated only when --strict is active.
     pub strict_violations: Vec<String>,
 }
@@ -538,13 +576,21 @@ Unknown keys are rejected so typos do not silently change behavior.
 | author dir style | `--author-dir-style` | `author_dir_style` | `heading-no-dates` |
 | dry run | `--dry-run` | — | `false` |
 | strict | `--strict` | — | `false` |
+| allow empty | `--allow-empty` | — | `false` |
+| allow partial | `--allow-partial` | — | `false` |
 
 Path resolution:
 
+- Empty `root`/`by_author` values are rejected.
+- `root` and `by_author` must be valid UTF-8 because the managed marker stores
+  them as JSON strings.
 - A relative `root` from the CLI resolves against the current directory.
 - A relative `root` from the config file resolves against the config file's
   directory.
 - A relative `by_author`, from either source, resolves against `root`.
+- Path resolution preserves `..` until the OS resolves symlink components;
+  `fs::canonicalize` then normalizes existing paths. Missing output
+  components are appended to the canonical nearest existing ancestor.
 - The resolved `root` is canonicalized and must exist and be a directory.
 - `by_author` is normalized to an absolute path. If it exists, it is
   canonicalized; if not, its nearest existing ancestor is canonicalized and the
@@ -592,6 +638,8 @@ let config = Config {
     author_dir_style,
     dry_run: cli.dry_run,
     strict: cli.strict,
+    allow_empty: cli.allow_empty,
+    allow_partial: cli.allow_partial,
 };
 
 validate_paths(&config)?;
@@ -604,6 +652,8 @@ Ok(config)
 
 `scan(root, excludes)`:
 
+- Canonicalizes `root` first, so relative roots and canonical exclusions line
+  up consistently.
 - Uses `walkdir` with `follow_links(false)`.
 - Includes only regular files whose extension is `.epub` (case-insensitive).
 - Skips symlinks entirely. This is deliberate:
@@ -611,15 +661,22 @@ Ok(config)
     moves or the exclusion path is stale.
   - It prevents symlink loops and surprises from libraries that use symlinked
     source files.
+- Symlinked `.epub` files and symlinked directories are reported as warnings
+  and set `ScanReport.incomplete`. They are not followed.
 - Skips hidden files and hidden directories (names beginning with `.`) except
   the root itself. This avoids `.calibre`, our marker, and similar metadata.
-- Excludes every path in `excludes`. The engine passes all managed output
-  roots: v0.1 has only `by_author`, but genre roots will join the same slice.
-  Even though symlinks are skipped, excluding generated trees avoids walking
-  them. Paths outside `root` are ignored.
+- Excludes every path in `excludes` that is inside `root`. The engine passes
+  all managed output roots: v0.1 has only `by_author`, but genre roots will
+  join the same slice. An exclusion outside the root or equal to the root is
+  ignored with a warning.
+- Walk failures and per-file canonicalization failures produce warnings and
+  set `incomplete`; the root itself remains fatal.
 - The slice is deliberately chosen over a single `exclude` path: adding a
   second managed tree (`By Genre`) must not require changing the scanner or
   every caller.
+- The engine refuses apply when `incomplete` unless `--allow-partial` is set.
+  A complete scan that finds zero EPUBs refuses to prune an existing managed
+  tree unless `--allow-empty` is set.
 - Records per-entry walk errors as warnings and continues. Failure to read the
   root itself is fatal.
 - Sorts books by `relative_path` so output and collision suffixes are
@@ -650,13 +707,15 @@ Author eligibility:
 1. Include `dc:creator` entries whose main role is `aut`/`author` or whose role
    is absent.
 2. Exclude explicit non-author roles such as `edt`, `trl`, `ill`, `nrt`, `pht`.
-3. If no eligible `dc:creator` exists, consider `dc:contributor` entries with
-   role `aut`.
+3. If no eligible `dc:creator` exists, consider only `dc:contributor` entries
+   with role `aut`/`author`. An unroled contributor is not treated as an
+   author.
 4. If still nothing, leave `authors` empty. The resolver turns that into the
    `Unknown Author` bucket.
 
-`Author.roles` is retained for diagnostics. Within a book, duplicate authors
-are deduplicated case-insensitively on `file_as` or `name`.
+`Author.roles` is retained for diagnostics. Within a book, deduplication checks
+both normalized names and `file_as` values crosswise, so `Mark Twain` with and
+without `file_as = "Twain, Mark"` is one author.
 
 If `read_book` fails (corrupt ZIP, malformed OPF, permission error), the engine:
 
@@ -674,6 +733,7 @@ GET https://id.loc.gov/authorities/names/suggest2
     ?q=<url-encoded query>
     &searchtype=leftanchored|keyword
     &count=50
+    &usage=true
 ```
 
 Documentation: <https://id.loc.gov/views/pages/swagger-api-docs/>  
@@ -684,6 +744,7 @@ The response is a JSON object whose `hits` array contains:
 - `aLabel` — authorized heading, e.g. `Twain, Mark, 1835-1910`
 - `uri` — authority URI, e.g. `http://id.loc.gov/authorities/names/n79021164`
 - `more.rdftypes` — e.g. `["PersonalName", "SimpleType", "Name", "Authority"]`
+- `contributions` — usage count, used only as a tie-breaker
 
 `NameTitle`/`Title` results are excluded. Candidates must include a recognized
 name type: `PersonalName`, `CorporateName`, `ConferenceName`, `FamilyName`, or
@@ -695,8 +756,15 @@ Queries are attempted in order, stopping early on a unique exact match:
 
 1. `file_as` with `searchtype=leftanchored`.
 2. Raw display name with `searchtype=keyword`.
-3. A local inverted form of the display name with `searchtype=leftanchored`,
-   used only as a last query attempt.
+3. A local inverted form of the display name with `searchtype=leftanchored`.
+4. The inverted form with diacritics stripped, if different.
+5. The inverted form with compact initials expanded (`CJ` → `C. J.`), if
+   different.
+6. The raw name with compact initials expanded, if different.
+
+The last three variants handle real-world metadata such as `Stanislaw Lem`
+(where the keyword query needs the diacritic or an inverted left-anchored
+query) and `CJ Cherryh` (where `Cherryh, C. J.` is the useful query).
 
 The local inversion is only a query heuristic. It is **not** used as the
 fallback directory name.
@@ -716,9 +784,16 @@ inverted heading and produces a precise left-anchored match.
 
 Normalization for comparison only (display headings are preserved):
 
-- Unicode NFKD, remove combining marks, lowercase.
-- Remove punctuation and whitespace for a compact signature, so
-  `Tolkien, J.R.R.` and `Tolkien, J. R. R.` compare equal.
+- Unicode NFKD, remove combining marks and transliterate non-decomposing
+  letters such as `ł` → `l`, then lowercase.
+- Tokenize on non-alphanumeric characters and group consecutive single-letter
+  initials, so `J. R. R.` → `jrr`, `C. J.` → `cj`, and `P. A. M.` → `pam`.
+- Compare token multisets rather than ordered strings. This handles both
+  natural-order EPUB names and inverted LC headings:
+  `Isaac Asimov` ≡ `Asimov, Isaac`; `Ursula K. Le Guin` ≡
+  `Le Guin, Ursula K.`.
+- Apply particle-aware split/join normalization, so `LeGuin` ≡ `Le Guin`,
+  `DeLaCruz` ≡ `de la Cruz`, and `McDonald` ≡ `Mc Donald`.
 - Strip trailing date qualifiers from both the input and candidate:
   - `Twain, Mark, 1835-1910` → `Twain, Mark`
   - `King, Martin Luther, Jr., 1929-1968` →
@@ -726,26 +801,55 @@ Normalization for comparison only (display headings are preserved):
   - `Clemens, Samuel, approximately 1770-1805` →
     `Clemens, Samuel`
   - `Smith, John, 1950-` → `Smith, John`
-- Treat a trailing parenthetical as:
-  - a full-name expansion if it contains at least two capitalized words
-    (`(John Ronald Reuel)`), allowing a base match; or
-  - a qualifier (`(Spirit)`, `(Musical group)`), which does not match unless the
-    input includes the same qualifier.
+- Strip common honorifics (`Dr.`, `Mr.`, `Mrs.`, `Ms.`, `Prof.`, etc.) from
+  both input and candidate text. This keeps `Dr. Seuss` aligned with
+  `Seuss, Dr.` and prevents `D. R. Smith` from degrading to a surname-only
+  match.
+- Treat a trailing parenthetical as a full-name expansion only for personal
+  names, and only when its word initials match the candidate's given-name
+  initials:
+  - `Tolkien, J. R. R. (John Ronald Reuel)` → `JRR` = `JRR`, expansion;
+  - `Shankar, R. (Ramamurti)` → `R` = `R`, expansion;
+  - `Doe, J. (Spirit)` → `J` ≠ `S`, qualifier;
+  - `Democratic Party (Concord, N.H.)` is corporate, so always a qualifier.
+- A qualifier does not match unless the input includes the same qualifier.
+- Exclude `NameTitle`/`Title` records, and exclude **personal-name** records
+  whose label has a date followed by a title suffix
+  (`..., 1892-1973. Return of the king`). Corporate/geographic records are not
+  subjected to this heuristic.
+- Parse dates with Unicode dashes, spaced ranges, three-digit years, century
+  forms (`active 19th century`), and BC/BCE/AD/CE markers.
 
-A candidate is an exact match when its base signature equals the input base
-signature. Selection:
+Selection:
 
-1. If there is exactly one exact match, accept it.
-2. If several exact matches differ only by dates, use dates from the input
-   `file_as`/heading to disambiguate. If that leaves one, accept it.
-3. Prefer a candidate without a parenthetical qualifier over one with a
-   qualifier.
-4. Otherwise return `Ambiguous`; do not guess.
-5. If no candidate matches, return `NotFound`.
+1. An **exact token-multiset match** is strong. If there is exactly one, accept
+   it (after date filtering when the input carries dates).
+2. If several exact matches share the base, use LC `contributions` as a
+   conservative tie-breaker: accept the top candidate only when it has at least
+   20 contributions and at least 10× the runner-up. This resolves names like
+   Douglas Adams and Stephen King without guessing among ordinary namesakes.
+3. A personal-name candidate whose tokens are a strict superset of the input is
+   a **partial** match, but only when the surname tokens also match. This lets
+   `Clemens, Samuel` see `Clemens, Samuel Langhorne` without treating
+   `Crichton-Stuart, Michael` as a middle-name variant of `Michael Crichton`.
+4. If one exact match conflicts with a partial match, accept the exact one only
+   when its usage count is at least 20 and at least 10× the partial match;
+   otherwise return `Ambiguous`.
+5. If actual years are present in the input, undated candidates are not
+   considered date-compatible; both exact and partial candidates are filtered
+   by date. A date qualifier with no years (e.g. `active 19th century`) does not
+   constrain the year comparison.
+6. Otherwise return `Ambiguous`; do not guess.
+7. If no candidate matches, return `NotFound`.
+
+Input matching is attempted for both `file_as` and the raw display name, so a
+dirty `file_as` such as `Twain, Mark (Author)` does not prevent the clean raw
+name from matching.
 
 This intentionally favors falling back over assigning a book to the wrong
 person. Common names such as `Smith, John` will often be ambiguous, which is the
-correct outcome.
+correct outcome. Usage tie-breaking only applies when one candidate is
+overwhelmingly more established than the alternatives.
 
 ### 10.4 Fallback behavior
 
@@ -789,21 +893,27 @@ The cache exists to keep a large scan practical and to avoid hammering
   `XDG_CACHE_HOME` values are ignored per the XDG spec. If the selected
   directory cannot be created or written, log a warning and use an in-memory
   cache for the run rather than silently switching to a system-wide cache.
-- Stores raw suggest2 hits, not final decisions:
+- Requests include `usage=true`; `contributions` is stored as the tie-breaker.
+- Stores suggested hits, not final decisions:
   - key: `names|<searchtype>|<count>|<query>`
-  - value: `fetched_at` plus `heading`, `uri`, `types` for each hit.
-- Positive and negative results are cached.
+  - value: `fetched_at` plus `heading`, `uri`, `types`, and `contributions` for
+    each hit.
+- Positive and negative results are cached. A response must contain both `q`
+  and `hits`; otherwise it is treated as malformed, retried, and not cached.
 - TTL: 30 days. Stale entries are refetched.
-- Cache writes are atomic (temporary file + rename). A corrupt or unwritable
+- Cache writes are atomic (`tempfile` in the same directory + `persist`). The
+  cache directory is created lazily only on flush. A corrupt or unwritable
   cache logs a warning and does not fail the run.
 - The cache is flushed after the resolution phase, including on a resolution
-  error, so successfully fetched entries are not lost.
+  error, so successfully fetched entries are not lost. Dry runs never flush.
 - HTTP:
   - descriptive `User-Agent: epubs2dirs/<version>`
   - connect timeout 10 s, overall timeout 20 s
   - at most 5 requests/second, sequential
   - 3 attempts on connection errors, 429, and 5xx
-  - exponential backoff 1 s / 2 s / 4 s; honor `Retry-After` up to 30 s
+  - waits of 1 s / 2 s between attempts; `Retry-After` integer seconds are
+    honored up to 30 s
+  - 200 responses with a body-read or JSON/schema failure are retried
 - A network/HTTP failure is fatal for the run and occurs before apply, so the
   existing output tree is left untouched.
 - There is no `--offline` or `--refresh-authorities` flag in v0.1. The TTL and
@@ -822,7 +932,10 @@ those, but it is out of scope.
 | `Ursula K. Le Guin` | raw keyword | `Le Guin, Ursula K., 1929-2018` | matched |
 | `J. R. R. Tolkien` | raw keyword, full-name expansion | `Tolkien, J. R. R. (John Ronald Reuel), 1892-1973` | matched |
 | `United States Department of Agriculture` | raw keyword | `United States. Department of Agriculture` | matched |
-| `Vincent van Gogh` (no dates) | inverted left-anchored | several different `Gogh, Vincent van` people | ambiguous → fallback |
+| `Douglas Adams` | inverted/keyword | `Adams, Douglas, 1952-2001` | matched via usage |
+| `Stephen King` | inverted/keyword | `King, Stephen, 1947-` | matched via usage |
+| `Erikson, Steven` | keyword/left-anchored | `Erikson, Steven` | exact wins over a low-usage partial match |
+| `Vincent van Gogh` (no dates) | keyword/left-anchored | famous `Gogh, Vincent van, 1853-1890` | matched via usage |
 | `Clemens, Samuel` | left-anchored | two different Clemens | ambiguous → fallback |
 | `Smith, John` | left-anchored | many different people | ambiguous → fallback |
 | no author metadata | — | — | `Unknown Author` |
@@ -847,9 +960,12 @@ Sanitization:
 
 - Replace `/` and `\` with `-`.
 - Replace NUL/control characters with spaces.
-- Trim leading/trailing whitespace and trailing dots.
+- Trim leading whitespace/dots and trailing whitespace. Keep trailing periods:
+  they are part of LC initials (`Cherryh, C. J.`). On Windows, a trailing
+  period is replaced with `_`.
 - Collapse repeated whitespace.
-- Limit to 200 bytes; truncate at a UTF-8 boundary and append `~<8 hex>`.
+- Limit to 200 bytes; truncate at a UTF-8 boundary and append a `~` plus
+  16-hex FNV-1a suffix if needed.
 - Reject empty results by using `Unknown Author`.
 - Append `_` to Windows-reserved names (`CON`, `PRN`, `AUX`, `NUL`, `COM1`,
   etc.) even on Unix, so a library tree remains portable.
@@ -863,8 +979,9 @@ Author directory collisions:
 - If two **different** LC URIs produce the same `HeadingNoDates` name, use the
   full `Heading` (with dates) for all colliding entries. This avoids merging
   different people.
-- If headings still collide after sanitization, append `~<8 hex>` to the later
-  entry in deterministic sorted order.
+- If headings still collide after sanitization, append a `~` plus 16-hex
+  FNV-1a suffix to **every** member of the collision group. The base is
+  truncated as needed so the final directory stays within 200 bytes.
 - Two unmatched authors with the same fallback name merge. They cannot be
   disambiguated without authority data.
 
@@ -873,6 +990,9 @@ Book filename collisions within one author directory:
 - Keep the source filename.
 - If two different source files have the same filename, append ` (2)`, ` (3)`,
   etc. before the extension, assigned by sorted source relative path.
+- Filename collision keys are case-folded and NFKC-normalized, so
+  `Book.epub` and `book.epub` collide on macOS/Windows even on a Linux
+  planning run.
 - Deduplicate identical source paths first, so the same book does not get a
   suffix against itself.
 
@@ -941,6 +1061,10 @@ Rules:
   user must move it aside or choose a different `by_author`.
 - If the marker exists but is unreadable, corrupt, has an unsupported version,
   or records a different `source_root`/`by_author`: fail loudly.
+- Marker writes use a unique `tempfile` with the prefix
+  `.epubs2dirs.json.tmp-`, `sync_all`, and `persist_noclobber`.
+  Startup treats a root containing only such stale temp files as empty and
+  cleans them before writing the marker.
 - The marker is hidden and is ignored by `dir2opds` with its default
   `-hide-dot-files=true`.
 
@@ -954,7 +1078,8 @@ Regular files and non-empty directories are never removed.
 ### 12.2 Apply algorithm
 
 1. **Preflight**
-   - Validate the marker/ownership rules.
+   - Validate the marker/ownership rules and normalize/reject `..` components
+     in plan paths. Targets must remain inside `source_root`.
    - For every desired link path:
      - if it is a directory or regular file, error;
      - if its parent is a symlink or regular file, error;
@@ -965,9 +1090,13 @@ Regular files and non-empty directories are never removed.
    - Compute a relative target with `pathdiff` from the link's parent to the
      absolute source file.
    - If the link is missing, create it.
-   - If it exists and resolves to the same target, leave it (`unchanged`).
-   - If it points elsewhere, create a temporary symlink in the same directory
-     and rename it over the old link (`replaced`).
+   - If it exists with the exact expected relative target, leave it
+     (`unchanged`). A correct absolute symlink is replaced to enforce relative
+     targets.
+   - If it points elsewhere, create a uniquely named temporary symlink in the
+     same directory and rename it over the old link (`replaced`). Temporary
+     names use a time/PID/counter nonce; existing files are never removed just
+     to make room.
 3. **Prune**
    - Walk the managed root with `follow_links(false)`.
    - Remove symlinks that are not in the desired map (`removed`).
@@ -978,14 +1107,19 @@ Regular files and non-empty directories are never removed.
 4. **Report**
    - Return counts and warnings.
 
-`--dry-run` performs the same preflight and diff, returns planned counts, and
-writes nothing. It does not create the root or marker.
+`--dry-run` performs the same preflight and diff, predicts link and directory
+counts, collects regular-file warnings, and writes nothing. It does not create
+the root or marker. `Engine` skips the advisory lock and authority-cache flush
+for dry runs. The summary labels the counts as planned.
 
 ### 12.3 Idempotency and failure behavior
 
 - A repeated run with unchanged inputs produces zero changes.
 - A crash mid-apply may leave a partial tree and a marker. The next run
-  reconciles it; no manifest repair is needed.
+  reconciles it; stale marker temp files are recognized and cleaned.
+- A crash between marker-temp creation and rename leaves only a known
+  `.epubs2dirs.json.tmp-*` file; the next run treats that as an empty managed
+  root and recovers.
 - If a source file disappears between scan and apply, the created link will be
   broken. Apply verifies each target after creation and records a warning; the
   next scan will drop the book and prune the link.
@@ -1027,7 +1161,9 @@ Logging:
 - Default level: info.
 - `-v`: debug; `-vv`: trace.
 - `RUST_LOG` can override the filter.
-- Progress and warnings go to stderr; the final summary goes to stdout.
+- Progress and warnings are emitted through `tracing` on stderr. The final
+  summary goes to stdout and repeats at most 50 warnings.
+- Dry-run summaries label link/directory counts as planned.
 
 Exit codes:
 
@@ -1041,6 +1177,10 @@ Exit codes:
 
 - Any metadata read error, fallback author, or ambiguous author is a strict
   violation.
+- An incomplete scan is fatal unless `--allow-partial`; with both
+  `--allow-partial` and `--strict`, the run returns `apply = None`.
+- A book with no eligible author (`Unknown Author`) is not itself a strict
+  violation.
 - If violations exist, `Engine::run_once` returns `Ok(RunReport)` with
   `apply = None`; nothing is written.
 - `main` prints the summary and exits 1 if `RunReport::strict_failed()`.
@@ -1051,6 +1191,9 @@ Normal mode:
 
 - Metadata errors become `Unknown Author` books.
 - Fallback/ambiguous authors use their fallback headings.
+- Incomplete scans require `--allow-partial`.
+- A zero-EPUB scan refuses to prune an existing managed tree unless
+  `--allow-empty`.
 - Apply proceeds; warnings are summarized; exit 0 unless apply itself fails.
 
 ## 15. Testing plan
@@ -1073,17 +1216,27 @@ Normal mode:
 - `scan` exclusion:
   - one managed root;
   - multiple managed roots (simulating `By Author` + `By Genre`);
-  - an exclusion outside the library root is ignored.
+  - an exclusion outside the library root or equal to the root is ignored
+    with a warning;
+  - symlinked books/directories and per-file failures set `incomplete`.
 - `author_dir_name`:
   - dates stripped for `HeadingNoDates`;
   - dates retained for `Heading`;
   - `Jr.` and `approximately` date cases;
   - punctuation, slash, control chars, long names, empty names;
   - Windows reserved names.
-- Author matching, with recorded suggest2 fixtures:
+- Author matching, with synthetic candidates modeled on suggest2 responses:
   - Twain (file_as), Asimov (raw keyword), Le Guin (particles),
     Tolkien (full-name expansion), USDA corporate;
-  - ambiguous Smith, ambiguous van Gogh, ambiguous Clemens;
+  - ambiguous Smith, ambiguous Clemens;
+  - usage tie-breaks for Douglas Adams, Stephen King, and Erikson;
+  - hyphenated surnames and title-suffixed personal-name records;
+  - qualifier-vs-expansion initial matching, including `(Spirit)` and
+    corporate/place qualifiers;
+  - symmetric honorific handling (`Dr. Seuss`, `D. R. Smith`);
+  - en dash/spaced/century/BC date forms;
+  - dated inputs rejecting undated candidates;
+  - dirty `file_as` falling back to the raw name;
   - no match;
   - query variant ordering and early stop;
   - candidate type filtering (`NameTitle` excluded).
@@ -1092,7 +1245,7 @@ Normal mode:
   - flat layout;
   - multiple authors;
   - unknown author;
-  - filename collisions;
+  - filename collisions, including case-insensitive collisions;
   - date-style heading collisions;
   - sanitization collisions.
 - `apply`:
@@ -1100,12 +1253,17 @@ Normal mode:
   - empty existing root;
   - refusal for non-empty unmarked root;
   - marker root mismatch;
+  - stale marker-temp recovery;
   - create/replace/unchanged/remove counts;
-  - dry-run changes nothing;
+  - dry-run changes nothing but predicts link/directory counts and warnings;
   - regular-file conflict aborts before mutation;
+  - parent-dir/`..` and out-of-root target rejection;
+  - absolute symlinks replaced with relative targets;
   - stale empty dirs pruned, non-empty dirs retained;
+  - advisory lock rejects a second run;
   - idempotent second run.
 - `RunReport::strict_failed`.
+- `is_placeholder_name` punctuation/plural handling.
 
 ### Integration tests
 
@@ -1117,23 +1275,26 @@ Normal mode:
 - Add a source, rerun, assert the new link appears.
 - Multiple-author book produces one link per author.
 - No-author/corrupt EPUB lands in `Unknown Author`.
-- `--dry-run` leaves the filesystem untouched.
-- `--strict` with a fallback author produces no tree and `strict_failed()`.
-- Output inside the library root is excluded from scanning.
+- `--dry-run` leaves the filesystem untouched and does not flush the cache.
+- `--strict` with a fallback author or metadata error produces no tree and
+  `strict_failed()`.
+- `--strict` with an incomplete scan (and `--allow-partial`) does not apply.
+- An empty scan refuses to prune a managed tree unless `--allow-empty`.
+- Symlinked source books require `--allow-partial`.
+- Contributor role filtering and mixed `file_as`/name deduplication.
+- Output inside the library root is excluded from scanning; a real EPUB
+  deliberately placed there must not be scanned.
 - Multiple managed roots inside the library root are all excluded.
+- Unmarked output is rejected before scanning/network work.
 - Remove the marker from a populated tree; next run refuses to touch it.
 
 ### HTTP/cache tests
 
-- Use a fake transport or `httpmock` for:
-  - 200 with valid suggest2 JSON;
-  - 429 then 200 (retry);
-  - 500 after retries (fatal);
-  - malformed JSON (fatal);
-  - cache hit avoids a second request;
-  - cache roundtrip and TTL expiry.
-- One `#[ignore]` live smoke test may query `id.loc.gov`; CI never depends on
-  the network.
+- Parse/filter a representative suggest2 JSON payload, including type and
+  title-suffix filtering.
+- Cache roundtrip and TTL expiry.
+- The live `id.loc.gov` path was validated manually against the mounted
+  library; CI never depends on the network.
 
 ### Platform tests
 
@@ -1227,7 +1388,7 @@ The intended shape:
 - Hardlink or copy fallback (would require a same-device check).
 - Windows symlink support.
 - Offline bulk LC authority index for airgapped deployments.
-- systemd unit and example deployment docs.
+- Deployment examples for non-NixOS systems.
 
 ## 18. Dependencies and MSRV
 
@@ -1251,12 +1412,11 @@ unicode-normalization = "0.1"
 pathdiff = "0.2"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tempfile = "3"
+fs2 = "0.4"
 
 [dev-dependencies]
-tempfile = "3"
-assert_cmd = "2"
-predicates = "3"
-zip = "9"
+zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 ```
 
 Notes:
@@ -1265,7 +1425,56 @@ Notes:
   `epub` crate and implement file-as/role extraction manually.
 - `ureq` feature names may need adjusting for the exact 3.x release; the design
   only requires JSON parsing, gzip decoding, and TLS.
+- `fs2` provides the advisory run lock; `tempfile` provides safe unique marker
+  and cache temporaries.
+- The Nix devshell sets `RUST_SRC_PATH` from `rustPlatform.rustLibSrc`; the
+  flake source filter and `.gitignore` exclude `target`, `result`, and
+  `.direnv`.
 - License is not finalized; dual `MIT OR Apache-2.0` is the suggested default.
+
+## 19. Nix packaging and NixOS module
+
+`nix/package.nix` is the single package definition. It reads the version from
+`Cargo.toml` and filters `.git`, `target`, `result`, and `.direnv`. It is used
+by:
+
+- `packages.${system}.default` and `packages.${system}.epubs2dirs`;
+- `overlays.default`, exposing `pkgs.epubs2dirs`;
+- the NixOS module's default `package`, through `pkgs.callPackage`.
+
+The module therefore builds against the consumer's nixpkgs; the flake package
+builds against the flake's nixpkgs. The flake also exports
+`apps.${system}.default` and `nixosModules.default` / `nixosModules.epubs2dirs`.
+
+`services.epubs2dirs`:
+
+- Accepts exactly one of `settings` or `configFile`.
+  - `settings` is a typed submodule with `root`, optional `by_author`, and
+    optional `author_dir_style`.
+  - `settings` is rendered with `pkgs.formats.toml`; both paths install the
+    result at `/etc/epubs2dirs/config.toml`.
+- Requires `settings.root` to be an absolute **string**. A Nix path literal
+  would copy the library into the Nix store.
+- Defaults to user `epubs2dirs` and group `media`. The module creates the
+  default user, declares the configured group (except `root`) so it merges with
+  any existing definition, and assumes a custom user already exists.
+  `supplementaryGroups` adds access groups.
+- Runs a oneshot systemd service:
+  - `After`/`Wants` `network-online.target`;
+  - `RequiresMountsFor` the configured library root when `settings` is used;
+  - `CacheDirectory=epubs2dirs` plus `XDG_CACHE_HOME=/var/cache`, giving
+    `/var/cache/epubs2dirs/authorities.json`;
+  - a six-hour start timeout for large first runs;
+  - `extraArgs` for runtime flags such as `--strict` and `--allow-partial`.
+- New `By Author` directories and the marker inherit group `media`, matching a
+  `media:media` library. The library root must be writable by the service
+  user/group, and `dir2opds` should run with read access to both trees.
+- Enables a daily timer by default:
+  - `OnCalendar=daily`, `Persistent=true`;
+  - when the timer is enabled the service is timer-driven;
+  - when disabled, the service runs at boot via `multi-user.target`.
+- Adds flake checks for the package and for both module configuration paths on
+  Linux. No VM test is included in v0.1.
 
 ## Appendix A: CLI and config examples
 

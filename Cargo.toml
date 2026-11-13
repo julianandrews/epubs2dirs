@@ -1,0 +1,26 @@
+[package]
+name = "epubs2dirs"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+description = "Create author-oriented symlink views of an EPUB library for dir2opds"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive", "env"] }
+serde = { version = "1", features = ["derive"] }
+toml = "1"
+rbook = { version = "0.7", default-features = false, features = ["prelude"] }
+walkdir = "2"
+ureq = { version = "3", features = ["json", "gzip"] }
+serde_json = "1"
+unicode-normalization = "0.1"
+pathdiff = "0.2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tempfile = "3"
+fs2 = "0.4"
+
+[dev-dependencies]
+zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
