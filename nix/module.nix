@@ -52,7 +52,7 @@ in
           options = {
             root = mkOption {
               type = types.str;
-              description = "Absolute path to the EPUB library root.";
+              description = "Absolute path to the book library root.";
               example = "/srv/books";
             };
 
@@ -173,7 +173,7 @@ in
     };
 
     systemd.services.epubs2dirs = {
-      description = "Generate author-oriented EPUB symlink view";
+      description = "Generate author-oriented book symlink view";
       after = [ "network-online.target" ];
       wants = [ "network-online.target" ];
       wantedBy = lib.optional (!cfg.timer.enable) "multi-user.target";

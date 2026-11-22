@@ -4,7 +4,7 @@ use clap::Parser;
 
 use crate::config::AuthorDirStyle;
 
-/// Create an author-oriented symlink view of an EPUB library for dir2opds.
+/// Create an author-oriented symlink view of an EPUB, PDF, and DJVU library for dir2opds.
 #[derive(Debug, Parser)]
 #[command(name = "epubs2dirs", version, about)]
 pub struct Cli {
@@ -28,7 +28,7 @@ pub struct Cli {
     #[arg(long)]
     pub dry_run: bool,
 
-    /// Fail if any EPUB cannot be read or any author is unresolved/ambiguous.
+    /// Fail if any supported book cannot be read or any author is unresolved/ambiguous.
     #[arg(long)]
     pub strict: bool,
 

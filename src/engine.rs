@@ -8,12 +8,14 @@ use crate::authority::{AuthorStatus, AuthorityResolver, LocResolver, ResolvedBoo
 use crate::config::Config;
 use crate::group::{GroupPlan, plan_authors};
 use crate::metadata::{Book, read_book};
-use crate::scan::scan;
+use crate::scan::{BookFormat, scan};
 
 #[derive(Debug, Default)]
 pub struct RunReport {
     pub scanned: usize,
     pub books: usize,
+    /// Files skipped because they carried no usable metadata.
+    pub skipped: usize,
     pub metadata_errors: usize,
     pub unique_authors: usize,
     pub matched: usize,
@@ -80,7 +82,7 @@ impl Engine {
             && has_managed_links(&self.config.by_author)?
         {
             bail!(
-                "scan found no EPUBs but {} contains managed links; pass --allow-empty to prune",
+                "scan found no supported books but {} contains managed links; pass --allow-empty to prune",
                 self.config.by_author.display()
             );
         }
@@ -102,7 +104,13 @@ impl Engine {
         let mut books = Vec::with_capacity(scan.books.len());
         for source in scan.books {
             match read_book(&source) {
-                Ok(book) => books.push(book),
+                Ok(Some(book)) => books.push(book),
+                Ok(None) => {
+                    report.skipped += 1;
+                    let message = format!("{}: no usable metadata", source.path.display());
+                    tracing::warn!(path = %source.path.display(), "skipping book without metadata");
+                    report.warnings.push(message);
+                }
                 Err(err) => {
                     report.metadata_errors += 1;
                     let message = format!("{}: {err:#}", source.path.display());
@@ -113,12 +121,16 @@ impl Engine {
                             .strict_violations
                             .push(format!("metadata error: {message}"));
                     }
-                    books.push(Book {
-                        source,
-                        title: None,
-                        authors: Vec::new(),
-                        subjects: Vec::new(),
-                    });
+                    if source.format() == Some(BookFormat::Epub) {
+                        books.push(Book {
+                            source,
+                            title: None,
+                            authors: Vec::new(),
+                            subjects: Vec::new(),
+                        });
+                    } else {
+                        report.skipped += 1;
+                    }
                 }
             }
         }

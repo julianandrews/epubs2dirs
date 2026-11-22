@@ -9,10 +9,38 @@ use crate::fsutil::canonicalize_allow_missing;
 
 #[derive(Debug, Clone)]
 pub struct SourceBook {
-    /// Absolute path to a regular EPUB file.
+    /// Absolute path to a regular supported book file.
     pub path: PathBuf,
     /// Path relative to the library root; used for ordering and reports.
     pub relative_path: PathBuf,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BookFormat {
+    Epub,
+    Pdf,
+    Djvu,
+}
+
+impl BookFormat {
+    pub fn from_path(path: &Path) -> Option<Self> {
+        let extension = path.extension().and_then(|ext| ext.to_str())?;
+        if extension.eq_ignore_ascii_case("epub") {
+            Some(Self::Epub)
+        } else if extension.eq_ignore_ascii_case("pdf") {
+            Some(Self::Pdf)
+        } else if extension.eq_ignore_ascii_case("djvu") || extension.eq_ignore_ascii_case("djv") {
+            Some(Self::Djvu)
+        } else {
+            None
+        }
+    }
+}
+
+impl SourceBook {
+    pub fn format(&self) -> Option<BookFormat> {
+        BookFormat::from_path(&self.path)
+    }
 }
 
 #[derive(Debug, Default)]
@@ -88,14 +116,11 @@ pub fn scan(root: &Path, excludes: &[PathBuf]) -> anyhow::Result<ScanReport> {
         };
 
         let path = entry.path();
-        let is_epub = path
-            .extension()
-            .and_then(|ext| ext.to_str())
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("epub"));
+        let format = BookFormat::from_path(path);
 
         if entry.file_type().is_symlink() {
-            if is_epub {
-                warnings.push(format!("skipping symlinked EPUB: {}", path.display()));
+            if format.is_some() {
+                warnings.push(format!("skipping symlinked book: {}", path.display()));
                 incomplete = true;
             } else if path.is_dir() {
                 warnings.push(format!("skipping symlinked directory: {}", path.display()));
@@ -104,7 +129,7 @@ pub fn scan(root: &Path, excludes: &[PathBuf]) -> anyhow::Result<ScanReport> {
             continue;
         }
 
-        if !entry.file_type().is_file() || !is_epub {
+        if !entry.file_type().is_file() || format.is_none() {
             continue;
         }
 
@@ -112,7 +137,7 @@ pub fn scan(root: &Path, excludes: &[PathBuf]) -> anyhow::Result<ScanReport> {
             Ok(absolute) => absolute,
             Err(err) => {
                 warnings.push(format!(
-                    "cannot resolve EPUB path {}: {err}",
+                    "cannot resolve book path {}: {err}",
                     path.display()
                 ));
                 incomplete = true;
@@ -151,20 +176,35 @@ mod tests {
     }
 
     #[test]
-    fn scans_epubs_case_insensitively_and_skips_hidden_dirs() {
+    fn scans_supported_books_case_insensitively_and_skips_hidden_dirs() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
         fs::create_dir_all(root.join("visible")).unwrap();
         fs::create_dir_all(root.join(".hidden")).unwrap();
         fs::write(root.join("visible/book.EPUB"), b"x").unwrap();
-        fs::write(root.join("visible/not-a-book.pdf"), b"x").unwrap();
+        fs::write(root.join("visible/book.PDF"), b"x").unwrap();
+        fs::write(root.join("visible/book.DJVU"), b"x").unwrap();
+        fs::write(root.join("visible/book.djv"), b"x").unwrap();
+        fs::write(root.join("visible/not-a-book.txt"), b"x").unwrap();
         fs::write(root.join(".hidden/book.epub"), b"x").unwrap();
 
         let report = scan(root, &[]).unwrap();
-        assert_eq!(report.books.len(), 1);
+        assert_eq!(report.books.len(), 4);
         assert_eq!(
             report.books[0].relative_path,
+            PathBuf::from("visible/book.DJVU")
+        );
+        assert_eq!(
+            report.books[1].relative_path,
             PathBuf::from("visible/book.EPUB")
+        );
+        assert_eq!(
+            report.books[2].relative_path,
+            PathBuf::from("visible/book.PDF")
+        );
+        assert_eq!(
+            report.books[3].relative_path,
+            PathBuf::from("visible/book.djv")
         );
     }
 
@@ -189,7 +229,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn skips_symlinked_epubs_and_marks_scan_incomplete() {
+    fn skips_symlinked_books_and_marks_scan_incomplete() {
         use std::os::unix::fs::symlink;
 
         let temp = tempfile::tempdir().unwrap();

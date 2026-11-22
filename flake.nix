@@ -1,5 +1,5 @@
 {
-  description = "epubs2dirs — author-oriented EPUB symlink views for dir2opds";
+  description = "epubs2dirs — author-oriented EPUB, PDF, and DJVU symlink views for dir2opds";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
@@ -102,7 +102,7 @@
           type = "app";
           program = "${self.packages.${pkgs.stdenv.hostPlatform.system}.default}/bin/epubs2dirs";
           meta = {
-            description = "Create author-oriented symlink views of an EPUB library for dir2opds";
+            description = "Create author-oriented symlink views of an EPUB, PDF, and DJVU library for dir2opds";
           };
         };
       });

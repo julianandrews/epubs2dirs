@@ -12,7 +12,7 @@ use common::{Creator, EpubVersion, write_epub, write_epub_with_contributors};
 use epubs2dirs::authority::{AuthorityMatch, AuthorityResolver, Resolution};
 use epubs2dirs::config::{AuthorDirStyle, Config};
 use epubs2dirs::engine::Engine;
-use epubs2dirs::metadata::{Author, read_book};
+use epubs2dirs::metadata::{Author, Book, read_book};
 use epubs2dirs::scan::SourceBook;
 
 struct FakeResolver {
@@ -87,6 +87,22 @@ fn source(path: &Path, root: &Path) -> SourceBook {
     }
 }
 
+fn read_required(source: SourceBook) -> Book {
+    read_book(&source)
+        .unwrap()
+        .expect("test book should have metadata")
+}
+
+fn fixture(name: &str) -> SourceBook {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures")
+        .join(name);
+    SourceBook {
+        relative_path: PathBuf::from(name),
+        path,
+    }
+}
+
 fn write_book(
     root: &Path,
     relative: &str,
@@ -107,7 +123,7 @@ fn reads_epub2_and_epub3_metadata() {
         EpubVersion::Epub2,
         &[Creator::author("Mark Twain", Some("Twain, Mark"))],
     );
-    let book = read_book(&source(&epub2, temp.path())).unwrap();
+    let book = read_required(source(&epub2, temp.path()));
     assert_eq!(book.title.as_deref(), Some("Test Book"));
     assert_eq!(book.authors.len(), 1);
     assert_eq!(book.authors[0].name, "Mark Twain");
@@ -124,13 +140,111 @@ fn reads_epub2_and_epub3_metadata() {
             Some("Le Guin, Ursula K."),
         )],
     );
-    let book = read_book(&source(&epub3, temp.path())).unwrap();
+    let book = read_required(source(&epub3, temp.path()));
     assert_eq!(book.authors[0].name, "Ursula K. Le Guin");
     assert_eq!(
         book.authors[0].file_as.as_deref(),
         Some("Le Guin, Ursula K.")
     );
     assert_eq!(book.authors[0].roles, vec!["aut"]);
+}
+
+#[test]
+fn reads_pdf_and_djvu_metadata() {
+    let pdf = read_required(fixture("metadata.pdf"));
+    assert_eq!(pdf.title.as_deref(), Some("Test PDF Book"));
+    assert_eq!(
+        pdf.authors
+            .iter()
+            .map(|author| author.name.as_str())
+            .collect::<Vec<_>>(),
+        ["Jane Doe", "John Smith"]
+    );
+
+    let djvu = read_required(fixture("metadata.djvu"));
+    assert_eq!(djvu.title.as_deref(), Some("Test DJVU Book"));
+    assert_eq!(
+        djvu.authors
+            .iter()
+            .map(|author| author.name.as_str())
+            .collect::<Vec<_>>(),
+        ["Jane Doe", "John Smith"]
+    );
+}
+
+#[test]
+fn skips_books_without_metadata() {
+    assert!(read_book(&fixture("no-metadata.pdf")).unwrap().is_none());
+    assert!(read_book(&fixture("no-metadata.djvu")).unwrap().is_none());
+}
+
+#[test]
+fn engine_links_pdf_and_djvu_authors() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("Books");
+    let library = root.join("library");
+    let by_author = root.join("By Author");
+    fs::create_dir_all(&library).unwrap();
+    fs::copy(fixture("metadata.pdf").path, library.join("metadata.pdf")).unwrap();
+    fs::copy(fixture("metadata.djvu").path, library.join("metadata.djvu")).unwrap();
+
+    let resolver = FakeResolver::new()
+        .with("Jane Doe", "Doe, Jane", "n1")
+        .with("John Smith", "Smith, John", "n2");
+    let mut engine = Engine::new(config(&root, &by_author), Box::new(resolver));
+    let report = engine.run_once().unwrap();
+    assert_eq!(report.scanned, 2);
+    assert_eq!(report.books, 2);
+    assert_eq!(report.skipped, 0);
+    for author in ["Doe, Jane", "Smith, John"] {
+        assert!(by_author.join(author).join("metadata.pdf").is_symlink());
+        assert!(by_author.join(author).join("metadata.djvu").is_symlink());
+    }
+}
+
+#[test]
+fn engine_skips_metadata_poor_books_without_links() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("Books");
+    let library = root.join("library");
+    let by_author = root.join("By Author");
+    fs::create_dir_all(&library).unwrap();
+    fs::copy(
+        fixture("no-metadata.pdf").path,
+        library.join("no-metadata.pdf"),
+    )
+    .unwrap();
+    fs::copy(
+        fixture("no-metadata.djvu").path,
+        library.join("no-metadata.djvu"),
+    )
+    .unwrap();
+
+    let mut engine = Engine::new(config(&root, &by_author), Box::new(FakeResolver::new()));
+    let report = engine.run_once().unwrap();
+    assert_eq!(report.scanned, 2);
+    assert_eq!(report.books, 0);
+    assert_eq!(report.skipped, 2);
+    assert_eq!(report.metadata_errors, 0);
+    assert!(!by_author.join("Unknown Author").exists());
+}
+
+#[test]
+fn engine_skips_unreadable_pdf_without_unknown_author_link() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("Books");
+    let library = root.join("library");
+    let by_author = root.join("By Author");
+    fs::create_dir_all(&library).unwrap();
+    fs::write(library.join("broken.pdf"), b"not a pdf").unwrap();
+
+    let mut engine = Engine::new(config(&root, &by_author), Box::new(FakeResolver::new()));
+    let report = engine.run_once().unwrap();
+    assert_eq!(report.scanned, 1);
+    assert_eq!(report.books, 0);
+    assert_eq!(report.skipped, 1);
+    assert_eq!(report.metadata_errors, 1);
+    assert!(!by_author.join("Unknown Author").exists());
 }
 
 #[test]
@@ -143,16 +257,14 @@ fn filters_placeholder_authors_and_handles_missing_creators() {
         &[Creator::author("Unknown", None)],
     );
     assert!(
-        read_book(&source(&unknown, temp.path()))
-            .unwrap()
+        read_required(source(&unknown, temp.path()))
             .authors
             .is_empty()
     );
 
     let missing = write_book(temp.path(), "missing.epub", EpubVersion::Epub3, &[]);
     assert!(
-        read_book(&source(&missing, temp.path()))
-            .unwrap()
+        read_required(source(&missing, temp.path()))
             .authors
             .is_empty()
     );
@@ -175,8 +287,7 @@ fn contributors_require_author_role_and_duplicate_creators_are_merged() {
         &[],
     );
     assert!(
-        read_book(&source(&contributor_only, temp.path()))
-            .unwrap()
+        read_required(source(&contributor_only, temp.path()))
             .authors
             .is_empty()
     );
@@ -193,7 +304,7 @@ fn contributors_require_author_role_and_duplicate_creators_are_merged() {
         }],
         &[],
     );
-    let book = read_book(&source(&contributor_author, temp.path())).unwrap();
+    let book = read_required(source(&contributor_author, temp.path()));
     assert_eq!(book.authors.len(), 1);
     assert_eq!(book.authors[0].name, "Jane Author");
 
@@ -212,10 +323,7 @@ fn contributors_require_author_role_and_duplicate_creators_are_merged() {
         &[],
     );
     assert_eq!(
-        read_book(&source(&duplicate, temp.path()))
-            .unwrap()
-            .authors
-            .len(),
+        read_required(source(&duplicate, temp.path())).authors.len(),
         1
     );
 }
@@ -241,7 +349,7 @@ fn empty_scan_refuses_to_prune_without_allow_empty() {
     fs::remove_file(&book_path).unwrap();
     let mut engine = Engine::new(config(&root, &by_author), Box::new(FakeResolver::new()));
     let err = engine.run_once().unwrap_err();
-    assert!(err.to_string().contains("scan found no EPUBs"));
+    assert!(err.to_string().contains("scan found no supported books"));
     assert!(by_author.join("Twain, Mark/book.epub").is_symlink());
 
     let mut config = config(&root, &by_author);

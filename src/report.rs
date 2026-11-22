@@ -5,7 +5,10 @@ use crate::engine::RunReport;
 /// Render the human-readable summary printed after a run.
 pub fn render_summary(report: &RunReport) -> String {
     let mut out = String::new();
-    let _ = writeln!(out, "Scanned: {} EPUBs", report.scanned);
+    let _ = writeln!(out, "Scanned: {} books", report.scanned);
+    if report.skipped > 0 {
+        let _ = writeln!(out, "Skipped: {} without usable metadata", report.skipped);
+    }
     if report.metadata_errors > 0 {
         let _ = writeln!(out, "Metadata errors: {}", report.metadata_errors);
     }

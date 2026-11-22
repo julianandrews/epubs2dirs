@@ -12,9 +12,10 @@ records that carry a title suffix. Those refinements are documented below.
 
 ## 1. Summary
 
-`epubs2dirs` scans an existing EPUB library recursively and creates navigable
-`By Author` directories containing symlinks to the original files. Author
-directories are normalized against the Library of Congress Name Authority File.
+`epubs2dirs` scans an existing EPUB, PDF, and DJVU library recursively and
+creates navigable `By Author` directories containing symlinks to the original
+files. Author directories are normalized against the Library of Congress Name
+Authority File.
 
 The first version is deliberately a batch tool. It is structured so that genre
 grouping and a long-running `watch` mode can be added without reworking the
@@ -27,10 +28,10 @@ the same files; it does not move, copy, or rewrite the library.
 
 ### Goals
 
-- Recursively find EPUB files under a configurable library root.
-- Read author metadata from EPUB 2 and EPUB 3 files.
+- Recursively find EPUB, PDF, and DJVU files under a configurable library root.
+- Read author metadata from EPUB 2/3, PDF Info dictionaries, and DJVU metadata.
 - Normalize authors with the LC Name Authority File, using a local cache.
-- Create `By Author/<author>/<book>.epub` symlink trees.
+- Create `By Author/<author>/<book>` symlink trees.
 - Be idempotent: rerunning reconciles links rather than duplicating them.
 - Never delete or overwrite unmanaged files.
 - Fail before modifying the tree when author lookup cannot complete.
@@ -41,8 +42,8 @@ the same files; it does not move, copy, or rewrite the library.
 - Genre symlink trees. The grouping/apply seam is prepared, but no genre logic
   ships yet.
 - `watch` / inotify daemon mode.
-- Rewriting, copying, or moving EPUB files.
-- Reading or indexing book contents beyond EPUB metadata.
+- Rewriting, copying, or moving book files.
+- Reading or indexing book contents beyond embedded metadata.
 - A database or a persistent manifest of every link. The output tree itself is
   the state, protected by a marker file.
 - Windows-first behavior. The design is Unix-first; Windows symlink support can
@@ -54,6 +55,8 @@ the same files; it does not move, copy, or rewrite the library.
 | Decision | Choice |
 | --- | --- |
 | EPUB parser | `rbook` 0.7, `default-features = false`, `prelude` |
+| PDF parser | `lopdf` 0.47, Info dictionary metadata |
+| DJVU parser | `djvu-rs` 0.46, pure Rust |
 | LC service | Suggest Service 2.0 (`/authorities/names/suggest2`) |
 | Config format | TOML, via `serde` + `toml` |
 | Config/args model | one resolved `Config` struct |
@@ -81,7 +84,7 @@ CLI + config file
   scan library  ->  SourceBook[]
        |
        v
-  read EPUB metadata  ->  Book[]
+  read book metadata  ->  Book[]
        |
        v
   resolve authors (LC + cache)  ->  ResolvedBook[]
@@ -127,8 +130,8 @@ epubs2dirs/
     lib.rs               public module tree and re-exports
     cli.rs               clap argument definitions
     config.rs            file config + CLI merge into one Config
-    scan.rs              recursive EPUB discovery
-    metadata.rs          EPUB metadata extraction via rbook
+    scan.rs              recursive book discovery
+    metadata.rs          EPUB/PDF/DJVU metadata extraction
     authority/
       mod.rs             AuthorityResolver, Resolution, resolved-author types
       loc.rs             id.loc.gov client + query strategy
@@ -265,7 +268,7 @@ use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone)]
 pub struct SourceBook {
-    /// Absolute path to a regular EPUB file.
+    /// Absolute path to a regular supported book file.
     pub path: PathBuf,
     /// Path relative to the library root; used for ordering and reports.
     pub relative_path: PathBuf,
@@ -308,8 +311,8 @@ pub struct Book {
     pub subjects: Vec<String>,
 }
 
-/// Read metadata from an EPUB. Author role filtering happens here.
-pub fn read_book(source: &SourceBook) -> anyhow::Result<Book>;
+/// Read metadata from a supported book. `Ok(None)` means skip it.
+pub fn read_book(source: &SourceBook) -> anyhow::Result<Option<Book>>;
 ```
 
 ### 6.6 `authority/mod.rs`
@@ -655,14 +658,15 @@ Ok(config)
 - Canonicalizes `root` first, so relative roots and canonical exclusions line
   up consistently.
 - Uses `walkdir` with `follow_links(false)`.
-- Includes only regular files whose extension is `.epub` (case-insensitive).
+- Includes only regular files whose extension is `.epub`, `.pdf`, `.djvu`, or
+  `.djv` (case-insensitive).
 - Skips symlinks entirely. This is deliberate:
   - It prevents re-ingesting our own generated symlink tree if `By Author`
     moves or the exclusion path is stale.
   - It prevents symlink loops and surprises from libraries that use symlinked
     source files.
-- Symlinked `.epub` files and symlinked directories are reported as warnings
-  and set `ScanReport.incomplete`. They are not followed.
+- Symlinked supported book files and symlinked directories are reported as
+  warnings and set `ScanReport.incomplete`. They are not followed.
 - Skips hidden files and hidden directories (names beginning with `.`) except
   the root itself. This avoids `.calibre`, our marker, and similar metadata.
 - Excludes every path in `excludes` that is inside `root`. The engine passes
@@ -675,8 +679,8 @@ Ok(config)
   second managed tree (`By Genre`) must not require changing the scanner or
   every caller.
 - The engine refuses apply when `incomplete` unless `--allow-partial` is set.
-  A complete scan that finds zero EPUBs refuses to prune an existing managed
-  tree unless `--allow-empty` is set.
+  A complete scan that finds zero supported books refuses to prune an existing
+  managed tree unless `--allow-empty` is set.
 - Records per-entry walk errors as warnings and continues. Failure to read the
   root itself is fatal.
 - Sorts books by `relative_path` so output and collision suffixes are
@@ -686,23 +690,33 @@ Ok(config)
 `SourceBook.relative_path` is retained for reporting and deterministic
 collision handling; the symlink target is always the absolute `path`.
 
-## 9. EPUB metadata extraction
+## 9. Metadata extraction
 
-`read_book` uses `rbook`:
+`read_book` dispatches by file extension:
 
-```rust
-rbook::Epub::options()
-    .skip_toc(true)
-    .open(&source.path)?
-```
+- `.epub` uses `rbook`:
+  ```rust
+  rbook::Epub::options()
+      .skip_toc(true)
+      .open(&source.path)?
+  ```
+- `.pdf` uses `lopdf::Document::load_metadata`, which reads the Info dictionary
+  without loading the whole document.
+- `.djvu`/`.djv` uses `djvu_rs::DjVuDocument::parse` followed by
+  `document.metadata()`, which reads `ANTa`/`ANTz` metadata and legacy
+  `METa`/`METz` chunks.
 
-- Only the OPF/container metadata is read; the spine and ToC are skipped.
-- `title` comes from the main title metadata if present.
-- `subjects` comes from `metadata.tags()` and is retained for future genre
-  grouping. It is not used in v0.1.
-- Authors come from `metadata.creators()`.
+For every format:
 
-Author eligibility:
+- `title` is the embedded title when present.
+- `subjects` comes from embedded subject/tag/keyword fields and is retained for
+  future genre grouping. It is not used in v0.1.
+- Authors are deduplicated after whitespace normalization.
+- PDF and DJVU author strings are split on `;`, ` & `, ` and `, and a
+  conservative `Last, First` comma rule so multi-author metadata produces one
+  symlink per author.
+
+EPUB author eligibility is unchanged:
 
 1. Include `dc:creator` entries whose main role is `aut`/`author` or whose role
    is absent.
@@ -717,11 +731,14 @@ Author eligibility:
 both normalized names and `file_as` values crosswise, so `Mark Twain` with and
 without `file_as = "Twain, Mark"` is one author.
 
-If `read_book` fails (corrupt ZIP, malformed OPF, permission error), the engine:
+If `read_book` returns no title and no authors, the engine skips the file and
+records a warning. If it fails (corrupt file, malformed metadata, permission
+error), the engine:
 
 - logs a warning and records a metadata error;
-- creates an `Unknown Author` book entry so the file is still reachable through
-  the generated view;
+- for EPUBs, creates an `Unknown Author` book entry so the file is still
+  reachable through the generated view;
+- for PDFs and DJVUs, skips the file rather than inventing an author;
 - fails the run in `--strict` mode before apply.
 
 ## 10. Author normalization
@@ -856,7 +873,7 @@ overwhelmingly more established than the alternatives.
 `fallback_heading` is deliberately simple:
 
 - `file_as` if present and non-empty;
-- otherwise the raw EPUB author name;
+- otherwise the raw embedded author name;
 - otherwise `Unknown Author`.
 
 No local inversion is used for the fallback directory name. A wrong local
@@ -1002,8 +1019,9 @@ Book filename collisions within one author directory:
   directory.
 - If two authors resolve to the same directory, the book is linked once there.
 - A book with no eligible authors goes under `Unknown Author`.
-- An unreadable/corrupt EPUB also goes under `Unknown Author` and is reported as
-  a metadata error.
+- An unreadable/corrupt EPUB goes under `Unknown Author` and is reported as a
+  metadata error. PDF/DJVU files with no metadata or a parse error are skipped
+  instead of inventing an author.
 - `Unknown Author` is a normal author directory; there is no special LC lookup.
 
 ### 11.4 Example tree
@@ -1268,13 +1286,15 @@ Normal mode:
 ### Integration tests
 
 - Build a temporary library with generated minimal EPUB 2 and EPUB 3 fixtures.
+- Build PDF and DJVU metadata fixtures and verify embedded title/author parsing.
 - Use `Engine::new` with a fake `AuthorityResolver`.
 - Run once and assert the exact symlink tree and relative targets.
 - Rerun and assert all links are unchanged.
 - Delete a source, rerun, assert the stale link and empty directory are removed.
 - Add a source, rerun, assert the new link appears.
 - Multiple-author book produces one link per author.
-- No-author/corrupt EPUB lands in `Unknown Author`.
+- No-author/corrupt EPUB lands in `Unknown Author`; metadata-poor PDF/DJVU
+  entries are skipped.
 - `--dry-run` leaves the filesystem untouched and does not flush the cache.
 - `--strict` with a fallback author or metadata error produces no tree and
   `strict_failed()`.
@@ -1338,7 +1358,7 @@ stable.
 
 The seams already in place:
 
-- `Book.subjects` is populated from EPUB metadata in v0.1.
+- `Book.subjects` is populated from embedded metadata.
 - `GroupPlan` is independent of how buckets are produced.
 - `apply` only needs a `GroupPlan`; it does not know about authors.
 - `Config` can add `by_genre: Option<PathBuf>` later; `Config::managed_roots`

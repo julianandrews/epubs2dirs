@@ -1,10 +1,11 @@
 # epubs2dirs
 
-Create author-oriented symlink views of an EPUB library for
+Create author-oriented symlink views of an EPUB, PDF, and DJVU library for
 [`dir2opds`](https://github.com/dubyte/dir2opds).
 
-`epubs2dirs` scans a library recursively, reads EPUB metadata, normalizes
-authors with the Library of Congress Name Authority File, and creates:
+`epubs2dirs` scans a library recursively, reads embedded book metadata,
+normalizes authors with the Library of Congress Name Authority File, and
+creates:
 
 ```text
 By Author/
@@ -26,7 +27,7 @@ cargo build --release
 install -m 0755 target/release/epubs2dirs /usr/local/bin/epubs2dirs
 ```
 
-The minimum Rust version is 1.88 (required by `rbook`).
+The minimum Rust version is 1.89 (required by `djvu-rs`).
 
 ### Nix
 
@@ -141,10 +142,10 @@ epubs2dirs --root /srv/books --strict
 
 - `--dry-run` reports planned changes without writing the output tree or the
   authority cache.
-- `--strict` fails before apply if any EPUB is unreadable or any author is
-  unresolved/ambiguous. A readable book with no eligible author metadata goes
-  under `Unknown Author` and is not itself a strict violation.
-- `--allow-empty` permits a zero-EPUB scan to prune an existing managed tree.
+- `--strict` fails before apply if any supported book is unreadable or any
+  author is unresolved/ambiguous. A readable book with no eligible author
+  metadata goes under `Unknown Author` and is not itself a strict violation.
+- `--allow-empty` permits a zero-book scan to prune an existing managed tree.
 - `--allow-partial` permits apply when scanning was incomplete (for example,
   unreadable entries or deliberately skipped symlinked books/directories).
 - `-v` / `-vv` increase log verbosity; `RUST_LOG` is also supported.
@@ -152,23 +153,26 @@ epubs2dirs --root /srv/books --strict
 
 ## Behavior
 
-- Scans only regular `.epub` files; source symlinks and hidden directories are
-  skipped. Symlinked books/directories, unreadable entries, and per-file races
-  mark the scan incomplete; apply refuses an incomplete scan unless
-  `--allow-partial` is passed.
+- Scans regular `.epub`, `.pdf`, `.djvu`, and `.djv` files; source symlinks and
+  hidden directories are skipped. Symlinked books/directories, unreadable
+  entries, and per-file races mark the scan incomplete; apply refuses an
+  incomplete scan unless `--allow-partial` is passed.
 - Excludes every managed output root from scanning. Exclusions outside the
   library root are ignored with a warning.
-- Refuses to prune an existing managed tree if the scan finds zero EPUBs,
-  unless `--allow-empty` is passed.
-- Reads EPUB 2 and EPUB 3 metadata with `rbook`.
+- Refuses to prune an existing managed tree if the scan finds zero supported
+  books, unless `--allow-empty` is passed.
+- Reads EPUB 2 and EPUB 3 metadata with `rbook`, PDF Info metadata with
+  `lopdf`, and DJVU metadata with `djvu-rs`.
+- PDF and DJVU files with no usable title and no author metadata are skipped.
 - Uses LC Suggest Service 2.0 (`id.loc.gov/authorities/names/suggest2`) with a
   local cache under `$XDG_CACHE_HOME/epubs2dirs/` (or `~/.cache`, or
   `/var/cache` for system services).
-- Falls back to `file_as`, then the raw EPUB author name, when LC has no
+- Falls back to `file_as`, then the raw embedded author name, when LC has no
   confident match. Ambiguous matches without a clear LC usage leader are
   reported rather than guessed.
 - Creates one flat directory per author and one symlink per eligible author
-  per book. Books with no usable author metadata go under `Unknown Author`.
+  per book. Books with no usable author metadata go under `Unknown Author`;
+  PDF/DJVU files with no metadata at all are skipped.
 - Requires the output directory to be empty or marked with
   `.epubs2dirs.json`; it refuses to manage an unmarked non-empty directory.
 - Once the marker exists, every symlink under that root is considered managed

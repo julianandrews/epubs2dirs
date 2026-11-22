@@ -33,7 +33,7 @@ rustPlatform.buildRustPackage {
   doCheck = true;
 
   meta = with lib; {
-    description = "Create author-oriented symlink views of an EPUB library for dir2opds";
+    description = "Create author-oriented symlink views of an EPUB, PDF, and DJVU library for dir2opds";
     license = with licenses; [
       mit
       asl20
