@@ -178,6 +178,10 @@ in
       wants = [ "network-online.target" ];
       wantedBy = lib.optional (!cfg.timer.enable) "multi-user.target";
 
+      unitConfig = optionalAttrs (cfg.settings != null) {
+        RequiresMountsFor = [ cfg.settings.root ];
+      };
+
       serviceConfig = {
         Type = "oneshot";
         User = cfg.user;
@@ -196,9 +200,6 @@ in
       }
       // optionalAttrs (cfg.supplementaryGroups != [ ]) {
         SupplementaryGroups = cfg.supplementaryGroups;
-      }
-      // optionalAttrs (cfg.settings != null) {
-        RequiresMountsFor = [ cfg.settings.root ];
       };
     };
 
